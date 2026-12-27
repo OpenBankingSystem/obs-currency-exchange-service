@@ -1,0 +1,161 @@
+syntax = "proto3";
+package obs.exchange.v1;
+
+import "google/protobuf/timestamp.proto";
+
+option java_package = "ua.obs.exchange.api.v1";
+option java_multiple_files = true;
+option java_outer_classname = "ExchangeBankProtocol";
+
+// Implemented by the bank connector, not by obs-currency-exchange-service.
+// The connector authenticates the exchange service by its mTLS identity.
+service ExchangeBankConnector {
+  rpc SubmitExchange(SubmitExchangeRequest) returns (SubmitExchangeResponse);
+}
+
+// Implemented by obs-currency-exchange-service. Only allowlisted connector workloads may call it.
+service ExchangeBankEventService {
+  // The bank's final decision on an accepted order. Repeating an event_id with the same content is safe.
+  // ABORTED means the acceptance is not recorded yet: repeat the same event later.
+  rpc ReportExchangeResult(ReportExchangeResultRequest) returns (ReportExchangeResultResponse);
+}
+
+enum DealType {
+  DEAL_TYPE_UNSPECIFIED = 0;
+  // Hryvnia is debited, foreign currency is credited.
+  DEAL_TYPE_BUY = 1;
+  // Foreign currency is debited, hryvnia is credited.
+  DEAL_TYPE_SELL = 2;
+  // One foreign currency is debited, another one is credited.
+  DEAL_TYPE_CONVERT = 3;
+}
+enum AmountSide {
+  AMOUNT_SIDE_UNSPECIFIED = 0;
+  // amount_minor is what leaves the debit account.
+  AMOUNT_SIDE_DEBIT = 1;
+  // amount_minor is what must reach the credit account.
+  AMOUNT_SIDE_CREDIT = 2;
+}
+enum RateType {
+  RATE_TYPE_UNSPECIFIED = 0;
+  // The bank's rate at execution.
+  RATE_TYPE_MARKET = 1;
+  // The agreed rate in fixed_rate.
+  RATE_TYPE_FIXED = 2;
+}
+enum Settlement {
+  SETTLEMENT_UNSPECIFIED = 0;
+  SETTLEMENT_TOD = 1;
+  SETTLEMENT_TOM = 2;
+  SETTLEMENT_SPOT = 3;
+  // On settlement_date.
+  SETTLEMENT_FORWARD = 4;
+}
+
+// All amounts are integers in ISO 4217 minor units. Rates are exact decimal strings:
+// hryvnia per foreign unit for BUY and SELL, credit units per debit unit for CONVERT.
+message ExchangeTerms {
+  DealType deal_type = 1;
+  string document_number = 2;
+  // YYYY-MM-DD
+  string document_date = 3;
+  string debit_account_id = 4;
+  string debit_iban = 5;
+  string debit_currency = 6;
+  string credit_account_id = 7;
+  string credit_iban = 8;
+  string credit_currency = 9;
+  AmountSide amount_side = 10;
+  int64 amount_minor = 11;
+  RateType rate_type = 12;
+  optional string fixed_rate = 13;
+  Settlement settlement = 14;
+  optional string settlement_date = 15;
+  // National Bank directory kod_f092.
+  optional string ground_code = 16;
+  // National Bank directory kl_r040.
+  optional string operation_code = 17;
+  optional string contract_number = 18;
+  optional string contract_date = 19;
+  repeated SupportingDocument documents = 20;
+  string purpose = 21;
+  // The client's reason for buying while holding enough of the same currency. The bank decides whether to accept it.
+  optional string own_funds_exemption = 22;
+  optional string contact_name = 23;
+  optional string contact_phone = 24;
+}
+message SupportingDocument {
+  string type = 1;
+  string number = 2;
+  string date = 3;
+  optional int64 amount_minor = 4;
+  optional string currency = 5;
+  optional string counterparty = 6;
+}
+
+message SubmitExchangeRequest {
+  // Permanent deduplication key at the bank; identical in every retry.
+  string order_id = 1;
+  string client_id = 2;
+  ExchangeTerms terms = 3;
+  // Expected by the service calendar; the bank's date in the result is authoritative.
+  string expected_value_date = 4;
+  google.protobuf.Timestamp created_at = 5;
+  // SHA-256 of the signed terms inside signed_body.payloadBase64.
+  string content_hash = 6;
+  // Exact JSON envelope bytes the user signed. Never reserialize.
+  bytes signed_body = 7;
+  string signing_hash = 8;
+  repeated ExchangeSignature signatures = 9;
+  // Explicit dev/test approval, never a cryptographic signature.
+  bool test_signing = 10;
+}
+message ExchangeSignature {
+  string user_id = 1;
+  string key_id = 2;
+  string certificate_base64 = 3;
+  string signature_base64 = 4;
+  google.protobuf.Timestamp verified_at = 5;
+}
+message SubmitExchangeResponse {
+  // True only after the bank registered the order and assigned its identifier.
+  bool accepted = 1;
+  // 1..255 characters without surrounding spaces or control characters.
+  string bank_order_id = 2;
+  // Required for a definitive rejection, at most 64 characters.
+  string code = 3;
+  // False without acceptance is a guarantee that the bank did not take the order.
+  // An unknown outcome must be retryable.
+  bool retryable = 4;
+}
+
+message ReportExchangeResultRequest {
+  // Unique within the client, 1..128 characters of [A-Za-z0-9._:-].
+  string event_id = 1;
+  string client_id = 2;
+  string order_id = 3;
+  string bank_order_id = 4;
+  oneof result {
+    ExchangeExecution execution = 5;
+    ExchangeRejection rejection = 6;
+  }
+}
+message ExchangeExecution {
+  // Actual figures of the bank.
+  string rate = 1;
+  int64 debited_minor = 2;
+  int64 credited_minor = 3;
+  // Bank commission outside debited_minor; set both or none.
+  optional int64 commission_minor = 4;
+  optional string commission_currency = 5;
+  string value_date = 6;
+  google.protobuf.Timestamp executed_at = 7;
+}
+message ExchangeRejection {
+  // UPPER_SNAKE_CASE code, at most 64 characters.
+  string code = 1;
+}
+message ReportExchangeResultResponse {
+  string order_id = 1;
+  int64 revision = 2;
+}

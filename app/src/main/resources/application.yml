@@ -1,0 +1,109 @@
+spring:
+  application:
+    name: obs-currency-exchange-service
+  threads:
+    virtual:
+      enabled: true
+  datasource:
+    url: ${EXCHANGE_DB_URL}
+    username: ${EXCHANGE_DB_USERNAME}
+    password: ${EXCHANGE_DB_PASSWORD}
+    hikari:
+      maximum-pool-size: 10
+      connection-timeout: 3000
+  jackson:
+    deserialization:
+      fail-on-unknown-properties: true
+      accept-float-as-int: false
+      fail-on-null-for-primitives: true
+  jpa:
+    open-in-view: false
+    hibernate:
+      ddl-auto: validate
+    properties:
+      hibernate:
+        jdbc:
+          time_zone: UTC
+  flyway:
+    schemas: exchange
+    default-schema: exchange
+  kafka:
+    bootstrap-servers: ${EXCHANGE_KAFKA_BOOTSTRAP_SERVERS:localhost:9092}
+    properties:
+      ssl.protocol: TLSv1.3
+      ssl.enabled.protocols: TLSv1.3
+      security.protocol: ${EXCHANGE_KAFKA_SECURITY_PROTOCOL:PLAINTEXT}
+  grpc:
+    server:
+      port: ${EXCHANGE_GRPC_PORT:9103}
+      max-inbound-message-size: 64KB
+      reflection:
+        enabled: false
+      ssl:
+        enabled: true
+        bundle: grpc-server
+        client-auth: REQUIRE
+  ssl:
+    bundle:
+      pem:
+        grpc-server:
+          options:
+            enabled-protocols: TLSv1.3
+          reload-on-update: true
+          keystore:
+            certificate: ${EXCHANGE_TLS_CERTIFICATE}
+            private-key: ${EXCHANGE_TLS_PRIVATE_KEY}
+          truststore:
+            certificate: ${EXCHANGE_TLS_CA}
+server:
+  port: ${EXCHANGE_HTTP_PORT:8103}
+  shutdown: graceful
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health
+  endpoint:
+    health:
+      show-details: never
+      probes:
+        enabled: true
+      group:
+        readiness:
+          include: readinessState,db
+exchange:
+  grpc:
+    bank-connectors: ${EXCHANGE_BANK_CONNECTORS:}
+  dependencies:
+    auth: ${EXCHANGE_AUTH_ADDRESS}
+    access: ${EXCHANGE_ACCESS_ADDRESS}
+    account: ${EXCHANGE_ACCOUNT_ADDRESS}
+    reference: ${EXCHANGE_REFERENCE_ADDRESS}
+    esign: ${EXCHANGE_ESIGN_ADDRESS}
+    certificate: ${EXCHANGE_DEPENDENCY_TLS_CERTIFICATE}
+    private-key: ${EXCHANGE_DEPENDENCY_TLS_PRIVATE_KEY}
+    ca: ${EXCHANGE_DEPENDENCY_TLS_CA}
+    # eSign requires different identities for registering documents and for reading evidence.
+    evidence-certificate: ${EXCHANGE_EVIDENCE_TLS_CERTIFICATE}
+    evidence-private-key: ${EXCHANGE_EVIDENCE_TLS_PRIVATE_KEY}
+    deadline-ms: ${EXCHANGE_DEPENDENCY_DEADLINE_MS:3000}
+  # Without an address submitted orders wait in the queue.
+  bank:
+    address: ${EXCHANGE_BANK_ADDRESS:}
+    certificate: ${EXCHANGE_BANK_TLS_CERTIFICATE:}
+    private-key: ${EXCHANGE_BANK_TLS_PRIVATE_KEY:}
+    ca: ${EXCHANGE_BANK_TLS_CA:}
+    deadline-ms: ${EXCHANGE_BANK_DEADLINE_MS:10000}
+  orders:
+    cut-off: "${EXCHANGE_CUT_OFF:16:00}"
+    rate-deviation-warning: ${EXCHANGE_RATE_DEVIATION_WARNING:0.05}
+    dispatch-attempts: ${EXCHANGE_DISPATCH_ATTEMPTS:8}
+    dispatch-retry: ${EXCHANGE_DISPATCH_RETRY:PT5S}
+  dispatch:
+    enabled: ${EXCHANGE_DISPATCH_ENABLED:true}
+    interval: ${EXCHANGE_DISPATCH_INTERVAL:PT1S}
+  test-signing:
+    enabled: ${EXCHANGE_TEST_SIGNING_ENABLED:false}
+obs:
+  audit:
+    relay-enabled: ${EXCHANGE_AUDIT_RELAY_ENABLED:true}
