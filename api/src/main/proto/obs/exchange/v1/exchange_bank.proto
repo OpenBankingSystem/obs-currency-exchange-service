@@ -11,6 +11,9 @@ option java_outer_classname = "ExchangeBankProtocol";
 // The connector authenticates the exchange service by its mTLS identity.
 service ExchangeBankConnector {
   rpc SubmitExchange(SubmitExchangeRequest) returns (SubmitExchangeResponse);
+  // What became of an earlier submission whose answer was lost. Read-only: never submits, reserves or moves money.
+  // Required: without it a lost answer is never resolved automatically.
+  rpc LookupExchange(LookupExchangeRequest) returns (LookupExchangeResponse);
 }
 
 // Implemented by obs-currency-exchange-service. Only allowlisted connector workloads may call it.
@@ -103,12 +106,16 @@ message SubmitExchangeRequest {
   google.protobuf.Timestamp created_at = 5;
   // SHA-256 of the signed terms inside signed_body.payloadBase64.
   string content_hash = 6;
-  // Exact JSON envelope bytes the user signed. Never reserialize.
+  // Envelope common to all signatures; every signature covers its own signed_body. Never reserialize.
   bytes signed_body = 7;
   string signing_hash = 8;
   repeated ExchangeSignature signatures = 9;
   // Explicit dev/test approval, never a cryptographic signature.
   bool test_signing = 10;
+  // The company's completed signature matrix session. Absent only for orders sent before the matrix was required.
+  optional string matrix_session_id = 11;
+  int64 matrix_revision = 12;
+  repeated ExchangeTestApproval test_approvals = 13;
 }
 message ExchangeSignature {
   string user_id = 1;
@@ -116,6 +123,16 @@ message ExchangeSignature {
   string certificate_base64 = 3;
   string signature_base64 = 4;
   google.protobuf.Timestamp verified_at = 5;
+  // Group of the signature matrix; one person may sign for several groups. Absent together with the matrix session.
+  optional string group_id = 6;
+  // Exact bytes this signature covers; the request's signed_body when group_id is absent.
+  bytes signed_body = 7;
+}
+message ExchangeTestApproval {
+  string user_id = 1;
+  string group_id = 2;
+  bytes signed_body = 3;
+  google.protobuf.Timestamp approved_at = 4;
 }
 message SubmitExchangeResponse {
   // True only after the bank registered the order and assigned its identifier.
@@ -125,8 +142,35 @@ message SubmitExchangeResponse {
   // Required for a definitive rejection, at most 64 characters.
   string code = 3;
   // False without acceptance is a guarantee that the bank did not take the order.
-  // An unknown outcome must be retryable.
+  // An unknown outcome must be retryable; the service then asks LookupExchange before it submits again.
   bool retryable = 4;
+}
+
+message LookupExchangeRequest {
+  string order_id = 1;
+  string client_id = 2;
+  // From SubmitExchangeRequest.
+  string content_hash = 3;
+}
+enum BankLookupStatus {
+  // Not known, not decided yet, or no record that proves anything. The service asks again later.
+  BANK_LOOKUP_STATUS_UNKNOWN = 0;
+  BANK_LOOKUP_STATUS_ACCEPTED = 1;
+  // Proof that the bank did not take the order, including every attempt still on its way. Only this permits another submission.
+  BANK_LOOKUP_STATUS_NOT_ACCEPTED = 2;
+  // Definitive rejection. The order is never submitted again.
+  BANK_LOOKUP_STATUS_REJECTED = 3;
+}
+message LookupExchangeResponse {
+  // The three identifiers repeat the request; an answer about anything else is ignored.
+  string order_id = 1;
+  string client_id = 2;
+  string content_hash = 3;
+  BankLookupStatus status = 4;
+  // Only for ACCEPTED, under the rules of SubmitExchangeResponse.
+  string bank_order_id = 5;
+  // Only for REJECTED: UPPER_SNAKE_CASE code, at most 64 characters.
+  string code = 6;
 }
 
 message ReportExchangeResultRequest {
@@ -139,6 +183,9 @@ message ReportExchangeResultRequest {
     ExchangeExecution execution = 5;
     ExchangeRejection rejection = 6;
   }
+  // From SubmitExchangeRequest. Lets the result be recorded when the answer to the submission was lost; without it the
+  // service answers ABORTED until a lookup has confirmed the acceptance.
+  optional string content_hash = 7;
 }
 message ExchangeExecution {
   // Actual figures of the bank.

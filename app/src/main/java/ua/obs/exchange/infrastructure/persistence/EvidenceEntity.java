@@ -12,6 +12,10 @@ class EvidenceEntity {
     @Column(name = "signed_content", nullable = false) byte[] signedContent;
     @Column(name = "signing_hash", nullable = false, length = 64) String signingHash;
     @JdbcTypeCode(SqlTypes.JSON) @Column(nullable = false, columnDefinition = "jsonb") String signatures;
+    @JdbcTypeCode(SqlTypes.JSON) @Column(name = "test_approvals", nullable = false, columnDefinition = "jsonb") String testApprovals;
+    /** Null only for orders sent before the matrix was required. */
+    @Column(name = "matrix_session_id") UUID matrixSessionId;
+    @Column(name = "matrix_revision") Long matrixRevision;
     @Column(name = "test_signing", nullable = false) boolean testSigning;
     protected EvidenceEntity() { }
 }

@@ -4,13 +4,17 @@ import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
+import java.util.function.Supplier;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.support.TransactionOperations;
 import ua.obs.exchange.domain.*;
 
-/** Sends queued orders to the bank: a short transaction before and after the call, none during it. */
+/**
+ * Sends queued orders to the bank: a short transaction before and after every call, none during it. When an answer is lost, the bank is asked
+ * what became of the order, and only its proof of non-acceptance permits another submission.
+ */
 @Service
 public class OrderDispatch {
     private static final Logger LOG = LoggerFactory.getLogger(OrderDispatch.class);
@@ -33,15 +37,26 @@ public class OrderDispatch {
         if (!bank.configured()) return false;
         var claimed = tx.execute(status -> claim());
         if (claimed == null) return false;
-        BankReply reply;
-        try { reply = bank.submit(claimed.order(), claimed.evidence()); }
-        catch (RuntimeException failure) {
-            LOG.warn("Bank call failed for exchange order {}: {}", claimed.order().id(), failure.getClass().getName());
-            reply = BankReply.unknown("BANK_UNAVAILABLE");
+        // A lookup never sends anything, so the bank is asked even when nothing may be sent any more.
+        var known = claimed.lease().submitted() ? ask(claimed, () -> bank.lookup(claimed.order())) : BankReply.notAccepted();
+        // After the last attempt the company decides whether it still wants the order.
+        boolean mayRepeat = claimed.order().state() == OrderState.SENDING && claimed.lease().attempt() <= settings.dispatchAttempts();
+        if (known.outcome() != BankReply.Outcome.NOT_ACCEPTED || !mayRepeat) {
+            tx.executeWithoutResult(status -> complete(claimed, known));
+            return true;
         }
-        var answer = reply;
+        boolean started = Boolean.TRUE.equals(tx.execute(status -> queue.startSubmission(claimed.lease(), now(), now().plus(settings.dispatchLease()))));
+        if (!started) return true;
+        var answer = ask(claimed, () -> bank.submit(claimed.order(), claimed.evidence()));
         tx.executeWithoutResult(status -> complete(claimed, answer));
         return true;
+    }
+    private BankReply ask(Claimed claimed, Supplier<BankReply> call) {
+        try { return call.get(); }
+        catch (RuntimeException failure) {
+            LOG.warn("Bank call failed for exchange order {}: {}", claimed.order().id(), failure.getClass().getName());
+            return BankReply.unknown("BANK_UNAVAILABLE");
+        }
     }
 
     private Claimed claim() {
@@ -49,12 +64,8 @@ public class OrderDispatch {
         var lease = queue.claim(now, now.plus(settings.dispatchLease())).orElse(null);
         if (lease == null) return null;
         var order = orders.lock(lease.orderId()).orElseThrow();
-        if (lease.attempt() > settings.dispatchAttempts()) {
-            // Every earlier attempt ended with a crash or a lost lease.
-            journal.bySystem(JOB, OrderAction.DISPATCH_FAILED, order, order.sending(now).fail(ExchangeOrder.ATTEMPTS_EXHAUSTED, now), ExchangeOrder.ATTEMPTS_EXHAUSTED);
-            queue.done(lease);
-            return null;
-        }
+        // The state and the revision the client sees change only when the bank answers.
+        if (order.state() == OrderState.OUTCOME_UNKNOWN) return new Claimed(lease, order, null);
         var sending = journal.bySystem(JOB, OrderAction.DISPATCH_STARTED, order, order.sending(now), null);
         return new Claimed(lease, sending, orders.evidence(order.id()));
     }
@@ -63,7 +74,7 @@ public class OrderDispatch {
         var now = now();
         if (!queue.holds(claimed.lease(), now)) return;
         var order = orders.lock(claimed.order().id()).orElseThrow();
-        if (order.state() != OrderState.SENDING) return;
+        if (order.state() != OrderState.SENDING && order.state() != OrderState.OUTCOME_UNKNOWN) return;
         switch (reply.outcome()) {
             case ACCEPTED -> {
                 journal.bySystem(JOB, OrderAction.ACCEPTED_BY_BANK, order, order.accepted(reply.bankOrderId(), now), null);
@@ -73,14 +84,21 @@ public class OrderDispatch {
                 journal.bySystem(JOB, OrderAction.DISPATCH_FAILED, order, order.fail(reply.code(), now), reply.code());
                 queue.done(claimed.lease());
             }
+            case NOT_ACCEPTED -> {
+                journal.bySystem(JOB, OrderAction.DISPATCH_FAILED, order, order.fail(ExchangeOrder.ATTEMPTS_EXHAUSTED, now), ExchangeOrder.ATTEMPTS_EXHAUSTED);
+                queue.done(claimed.lease());
+            }
             case UNKNOWN -> {
-                if (claimed.lease().attempt() >= settings.dispatchAttempts()) {
-                    journal.bySystem(JOB, OrderAction.DISPATCH_FAILED, order, order.fail(ExchangeOrder.ATTEMPTS_EXHAUSTED, now), reply.code());
-                    queue.done(claimed.lease());
-                } else {
+                if (order.state() == OrderState.SENDING && claimed.lease().attempt() < settings.dispatchAttempts()) {
                     journal.bySystem(JOB, OrderAction.DISPATCH_POSTPONED, order, order.requeue(now), reply.code());
                     queue.retryAt(claimed.lease(), now.plus(delay(claimed.lease().attempt())));
+                    return;
                 }
+                if (order.state() == OrderState.SENDING) {
+                    journal.bySystem(JOB, OrderAction.DISPATCH_UNKNOWN, order, order.unknown(now), reply.code());
+                    LOG.warn("Bank outcome of exchange order {} is unknown; lookups continue and the bank should be asked", order.id());
+                }
+                queue.retryAt(claimed.lease(), now.plus(settings.reconcileDelay()));
             }
         }
     }

@@ -34,9 +34,10 @@ class GrpcBankGateway implements BankGateway, DisposableBean {
         var request = SubmitExchangeRequest.newBuilder().setOrderId(order.id().toString()).setClientId(order.clientId().toString()).setTerms(terms(order))
                 .setExpectedValueDate(order.expectedValueDate().toString()).setCreatedAt(timestamp(order.createdAt())).setContentHash(order.signed().hash())
                 .setSignedBody(ByteString.copyFrom(evidence.signedContent())).setSigningHash(evidence.signingHash()).setTestSigning(evidence.testSigning());
-        for (var signature : evidence.signatures()) request.addSignatures(ExchangeSignature.newBuilder().setUserId(signature.userId().toString())
-                .setKeyId(signature.keyId().toString()).setCertificateBase64(signature.certificateBase64()).setSignatureBase64(signature.signatureBase64())
-                .setVerifiedAt(timestamp(signature.verifiedAt())));
+        if (evidence.matrixSessionId() != null) request.setMatrixSessionId(evidence.matrixSessionId().toString()).setMatrixRevision(evidence.matrixRevision());
+        for (var approval : evidence.testApprovals()) request.addTestApprovals(ExchangeTestApproval.newBuilder().setUserId(approval.userId().toString())
+                .setGroupId(approval.groupId().toString()).setSignedBody(ByteString.copyFrom(approval.signedContent())).setApprovedAt(timestamp(approval.approvedAt())));
+        for (var signature : evidence.signatures()) request.addSignatures(signature(signature));
         try {
             return reply(ExchangeBankConnectorGrpc.newBlockingStub(channel).withDeadlineAfter(deadlineMs, TimeUnit.MILLISECONDS).submitExchange(request.build()));
         } catch (StatusRuntimeException error) {
@@ -48,14 +49,45 @@ class GrpcBankGateway implements BankGateway, DisposableBean {
         }
     }
 
+    private static ExchangeSignature signature(SigningEvidence.Signature signature) {
+        var result = ExchangeSignature.newBuilder().setUserId(signature.userId().toString()).setKeyId(signature.keyId().toString())
+                .setCertificateBase64(signature.certificateBase64()).setSignatureBase64(signature.signatureBase64()).setVerifiedAt(timestamp(signature.verifiedAt()));
+        if (signature.groupId() != null) result.setGroupId(signature.groupId().toString()).setSignedBody(ByteString.copyFrom(signature.signedContent()));
+        return result.build();
+    }
+    @Override public BankReply lookup(ExchangeOrder order) {
+        var request = LookupExchangeRequest.newBuilder().setOrderId(order.id().toString()).setClientId(order.clientId().toString()).setContentHash(order.signed().hash()).build();
+        try {
+            var response = ExchangeBankConnectorGrpc.newBlockingStub(channel).withDeadlineAfter(deadlineMs, TimeUnit.MILLISECONDS).lookupExchange(request);
+            if (!response.getOrderId().equals(request.getOrderId()) || !response.getClientId().equals(request.getClientId())
+                    || !response.getContentHash().equals(request.getContentHash())) return BankReply.unknown("INVALID_BANK_RESPONSE");
+            if (response.getStatus() == BankLookupStatus.BANK_LOOKUP_STATUS_ACCEPTED) return accepted(response.getBankOrderId());
+            if (!response.getBankOrderId().isEmpty()) return BankReply.unknown("INVALID_BANK_RESPONSE");
+            return switch (response.getStatus()) {
+                case BANK_LOOKUP_STATUS_NOT_ACCEPTED -> BankReply.notAccepted();
+                case BANK_LOOKUP_STATUS_REJECTED -> refused(response.getCode());
+                default -> BankReply.unknown("BANK_OUTCOME_UNKNOWN");
+            };
+        } catch (StatusRuntimeException error) {
+            // Even NOT_FOUND proves nothing: a delayed submission may still arrive.
+            return BankReply.unknown("BANK_UNAVAILABLE");
+        }
+    }
+    private static BankReply accepted(String bankId) {
+        return bankId.isBlank() || bankId.length() > 255 || !bankId.equals(bankId.strip()) || bankId.chars().anyMatch(Character::isISOControl)
+                ? BankReply.unknown("INVALID_BANK_RESPONSE") : BankReply.accepted(bankId);
+    }
+    /** Our own code for "may be sent again" must never come from the bank. */
+    private static BankReply refused(String code) {
+        return BankReply.refused(code.matches("[A-Z][A-Z0-9_]{1,63}") && !code.equals(ExchangeOrder.ATTEMPTS_EXHAUSTED) ? code : "BANK_REJECTED");
+    }
     private static BankReply reply(SubmitExchangeResponse response) {
         var bankId = response.getBankOrderId();
-        if (response.getAccepted()) return response.getRetryable() || bankId.isBlank() || bankId.length() > 255 || !bankId.equals(bankId.strip())
-                || bankId.chars().anyMatch(Character::isISOControl) ? BankReply.unknown("INVALID_BANK_RESPONSE") : BankReply.accepted(bankId);
+        if (response.getAccepted()) return response.getRetryable() ? BankReply.unknown("INVALID_BANK_RESPONSE") : accepted(bankId);
         // An empty answer must never end an order.
         if (!bankId.isEmpty() || !response.getRetryable() && response.getCode().isBlank()) return BankReply.unknown("INVALID_BANK_RESPONSE");
         if (response.getRetryable()) return BankReply.unknown("BANK_NOT_READY");
-        return BankReply.refused(response.getCode().matches("[A-Z][A-Z0-9_]{1,63}") ? response.getCode() : "BANK_REJECTED");
+        return refused(response.getCode());
     }
 
     private static ExchangeTerms terms(ExchangeOrder order) {

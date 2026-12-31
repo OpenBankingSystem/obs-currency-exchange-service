@@ -20,6 +20,9 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.function.Function;
 import tools.jackson.databind.json.JsonMapper;
 import ua.obs.exchange.api.v1.ExchangeBankConnectorGrpc;
+import ua.obs.exchange.api.v1.BankLookupStatus;
+import ua.obs.exchange.api.v1.LookupExchangeRequest;
+import ua.obs.exchange.api.v1.LookupExchangeResponse;
 import ua.obs.exchange.api.v1.SubmitExchangeRequest;
 import ua.obs.exchange.api.v1.SubmitExchangeResponse;
 import ua.obs.exchange.infrastructure.accesswire.*;
@@ -43,6 +46,12 @@ final class StandIns {
     static final Map<String, String> SIGNING_KEYS = new ConcurrentHashMap<>();
     static final List<SubmitExchangeRequest> BANK = new CopyOnWriteArrayList<>();
     static volatile Function<SubmitExchangeRequest, SubmitExchangeResponse> bankAnswer;
+    static final List<LookupExchangeRequest> LOOKUPS = new CopyOnWriteArrayList<>();
+    /** Null loses the answer. */
+    static volatile Function<LookupExchangeRequest, LookupExchangeResponse> lookupAnswer;
+    static LookupExchangeResponse.Builder found(LookupExchangeRequest request, BankLookupStatus status) {
+        return LookupExchangeResponse.newBuilder().setOrderId(request.getOrderId()).setClientId(request.getClientId()).setContentHash(request.getContentHash()).setStatus(status);
+    }
     static volatile Function<AuthorizationEvidence.Builder, AuthorizationEvidence.Builder> tamper;
     static volatile boolean referenceOutage;
     static volatile Instant now;
@@ -51,7 +60,8 @@ final class StandIns {
 
     static void reset() {
         for (var state : List.of(USERS, ACCOUNTS, LIMITS, RATES, DIRECTORIES, SIGNING, SIGNING_KEYS)) state.clear();
-        DENIED.clear(); BANK.clear(); referenceOutage = false; tamper = Function.identity();
+        DENIED.clear(); MATRIX.clear(); BANK.clear(); LOOKUPS.clear(); referenceOutage = false; tamper = Function.identity();
+        lookupAnswer = request -> found(request, BankLookupStatus.BANK_LOOKUP_STATUS_NOT_ACCEPTED).build();
         bankAnswer = request -> SubmitExchangeResponse.newBuilder().setAccepted(true).setBankOrderId("BANK-" + request.getOrderId()).build();
     }
     static UUID id() {
@@ -144,12 +154,26 @@ final class StandIns {
             answer(observer, response.build());
         }
     }
+    /** The matrix of the company; empty means it is not configured. */
+    static final List<UUID> MATRIX = new CopyOnWriteArrayList<>();
+    static final UUID GROUP = UUID.fromString("00000000-0000-4000-8000-000000000001");
+    static final UUID SESSION = UUID.fromString("00000000-0000-4000-8000-000000000009");
+    static byte[] signedFor(SigningRequest.Builder signing, UUID user) {
+        var mapper = new JsonMapper();
+        var fields = new LinkedHashMap<String, Object>(mapper.readValue(Base64.getDecoder().decode(signing.getContentBase64()), LinkedHashMap.class));
+        fields.put("schema", "obs-esign-envelope-v2");
+        fields.put("matrixPayloadBase64", Base64.getEncoder().encodeToString(String.join("\n", "obs-signature-matrix-v1", signing.getClientId(), SESSION.toString(), "4", signing.getResourceType(),
+                signing.getResourceId(), Long.toString(signing.getResourceRevision()), signing.getContentHash(), GROUP.toString(), user.toString()).getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+        return mapper.writeValueAsBytes(fields);
+    }
     private static final class Esign extends EsignServiceGrpc.EsignServiceImplBase {
         @Override public void registerDocument(RegisterDocumentRequest request, StreamObserver<SigningRequest> observer) {
             if (!"spiffe://obs.test/currency-exchange".equals(CALLER.get())) { refuse(observer, Status.PERMISSION_DENIED, "WORKLOAD_ACCESS_REJECTED"); return; }
+            if (!request.getUseSignatureMatrix() || request.getRequiredSignersCount() != 0) { refuse(observer, Status.INVALID_ARGUMENT, "SIGNATURE_MATRIX_REQUIRED"); return; }
             var known = SIGNING_KEYS.get(request.getIdempotencyKey());
             if (known != null) { answer(observer, SIGNING.get(known).build()); return; }
-            boolean open = SIGNING.values().stream().anyMatch(other -> other.getResourceId().equals(request.getResourceId())
+            if (MATRIX.isEmpty()) { refuse(observer, Status.ABORTED, "SIGNATURE_MATRIX_NOT_CONFIGURED"); return; }
+            boolean open = SIGNING.values().stream().anyMatch(other -> other.getResourceId().equals(request.getResourceId()) && other.getResourceRevision() == request.getResourceRevision()
                     && now.isBefore(Instant.ofEpochSecond(other.getExpiresAt().getSeconds())));
             if (open) { refuse(observer, Status.ABORTED, "SIGNING_REQUEST_ALREADY_EXISTS"); return; }
             var envelope = new LinkedHashMap<String, Object>();
@@ -160,7 +184,7 @@ final class StandIns {
             var id = id().toString();
             SIGNING.put(id, SigningRequest.newBuilder().setId(id).setClientId(request.getClientId()).setResourceType(request.getResourceType()).setResourceId(request.getResourceId())
                     .setResourceRevision(request.getResourceRevision()).setContentHash(request.getContentHash()).setSigningHash(JsonOrderCodec.sha256(content))
-                    .setContentBase64(Base64.getEncoder().encodeToString(content)).setDisplayJson(request.getDisplayJson()).addAllRequiredSigners(request.getRequiredSignersList())
+                    .setContentBase64(Base64.getEncoder().encodeToString(content)).setDisplayJson(request.getDisplayJson()).addAllRequiredSigners(MATRIX.stream().map(UUID::toString).toList())
                     .setState("OPEN").setExpiresAt(request.getExpiresAt()));
             SIGNING_KEYS.put(request.getIdempotencyKey(), id);
             answer(observer, SIGNING.get(id).build());
@@ -169,14 +193,21 @@ final class StandIns {
             if (!"spiffe://obs.test/currency-exchange-evidence".equals(CALLER.get())) { refuse(observer, Status.PERMISSION_DENIED, "WORKLOAD_ACCESS_REJECTED"); return; }
             var signing = SIGNING.get(request.getRequestId());
             if (!signing.getState().equals("VERIFIED")) { refuse(observer, Status.ABORTED, "REQUEST_NOT_VERIFIED"); return; }
-            answer(observer, tamper.apply(AuthorizationEvidence.newBuilder().setRequestId(signing.getId()).setClientId(signing.getClientId()).setResourceType(signing.getResourceType())
+            var evidence = AuthorizationEvidence.newBuilder().setRequestId(signing.getId()).setClientId(signing.getClientId()).setResourceType(signing.getResourceType())
                     .setResourceId(signing.getResourceId()).setResourceRevision(signing.getResourceRevision()).setContentHash(signing.getContentHash())
                     .setSigningHash(signing.getSigningHash()).setState("VERIFIED").setSignedContent(ByteString.copyFrom(Base64.getDecoder().decode(signing.getContentBase64())))
-                    .addSignatures(VerifiedSignature.newBuilder().setUserId(signing.getRequiredSigners(0)).setKeyId(id().toString()).setCertificateBase64("AQID")
-                            .setSignatureBase64("BAUG").setVerifiedAt(timestamp(now)))).build());
+                    .setMatrixSessionId(SESSION.toString()).setMatrixRevision(4);
+            for (var user : signing.getRequiredSignersList()) evidence.addSignatures(VerifiedSignature.newBuilder().setUserId(user).setKeyId(id().toString()).setCertificateBase64("AQID")
+                    .setSignatureBase64("BAUG").setVerifiedAt(timestamp(now)).setGroupId(GROUP.toString()).setSignedContent(ByteString.copyFrom(signedFor(signing, UUID.fromString(user)))));
+            answer(observer, tamper.apply(evidence).build());
         }
     }
     private static final class Bank extends ExchangeBankConnectorGrpc.ExchangeBankConnectorImplBase {
+        @Override public void lookupExchange(LookupExchangeRequest request, StreamObserver<LookupExchangeResponse> observer) {
+            LOOKUPS.add(request);
+            var response = lookupAnswer.apply(request);
+            if (response == null) refuse(observer, Status.UNAVAILABLE, "LOST"); else answer(observer, response);
+        }
         @Override public void submitExchange(SubmitExchangeRequest request, StreamObserver<SubmitExchangeResponse> observer) {
             BANK.add(request);
             var response = bankAnswer.apply(request);

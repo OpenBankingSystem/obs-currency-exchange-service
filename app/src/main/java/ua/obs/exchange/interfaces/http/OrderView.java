@@ -11,14 +11,14 @@ import ua.obs.exchange.domain.*;
 record OrderView(UUID id, OrderState state, long revision, OrderTerms terms, String debitIban, String creditIban, String contentHash, Indication indication,
         Signing signing, LocalDate expectedValueDate, String bankOrderId, Execution execution, String failureCode, boolean retryable, UUID createdBy,
         Instant createdAt, Instant updatedAt) {
-    record Signing(UUID requestId, UUID signer, Instant expiresAt, boolean testSigning) { }
+    record Signing(UUID requestId, Instant expiresAt, boolean testSigning) { }
 
     static OrderView of(ExchangeOrder order) {
         var signed = order.signed();
         var signing = order.signing();
         return new OrderView(order.id(), order.state(), order.revision(), order.terms(), signed == null ? null : signed.debitIban(), signed == null ? null : signed.creditIban(),
                 signed == null ? null : signed.hash(), order.indication(),
-                signing == null ? null : new Signing(signing.requestId(), signing.signer(), signing.expiresAt(), signing.testSigning()),
+                signing == null ? null : new Signing(signing.requestId(), signing.expiresAt(), signing.testSigning()),
                 order.expectedValueDate(), order.bankOrderId(), order.execution(), order.failureCode(), order.retryable(), order.createdBy(), order.createdAt(), order.updatedAt());
     }
 }

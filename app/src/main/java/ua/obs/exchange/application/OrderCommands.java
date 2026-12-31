@@ -60,20 +60,17 @@ public class OrderCommands {
         });
     }
 
-    /** Opens an eSign request for the acting user, or returns the one that is still open for them. */
+    /** Opens an eSign request, or returns the one that is still open; the signature matrix decides who signs. */
     public ExchangeOrder requestSigning(Actor actor, String key, UUID id, long revision) {
         return execute(actor, key, OrderAction.SIGNING_REQUESTED, id, revision, null, () -> {
             var order = current(actor, id, revision);
             order.require(OrderState.READY);
             var open = order.signing();
-            if (open != null && open.active(now())) {
-                if (!open.signer().equals(actor.userId())) throw ExchangeProblem.conflict("SIGNING_BY_ANOTHER_USER");
-                return open;
-            }
+            if (open != null && open.active(now())) return open;
             int attempt = open == null ? 1 : open.attempt() + 1;
-            var opened = signing.register(order, actor.userId(), attempt, now().plus(settings.signingTime()));
+            var opened = signing.register(order, attempt, now().plus(settings.signingTime()));
             // An answer lost earlier can leave an expired request under this attempt.
-            return opened.active(now()) ? opened : signing.register(order, actor.userId(), attempt + 1, now().plus(settings.signingTime()));
+            return opened.active(now()) ? opened : signing.register(order, attempt + 1, now().plus(settings.signingTime()));
         }, request -> {
             var order = locked(actor, id, revision);
             if (request.equals(order.signing())) return order;
@@ -98,7 +95,7 @@ public class OrderCommands {
 
     public ExchangeOrder submit(Actor actor, String key, UUID id, long revision) { return send(actor, key, OrderAction.SUBMITTED, OrderState.AUTHORIZED, id, revision); }
 
-    /** Repeats an order whose fate at the bank is unknown; the same order ID protects from a second exchange. */
+    /** Asks the bank again about an unknown outcome, or sends once more what the bank proved it never took. The order ID stays the same. */
     public ExchangeOrder retry(Actor actor, String key, UUID id, long revision) { return send(actor, key, OrderAction.RETRIED, OrderState.FAILED, id, revision); }
 
     public ExchangeOrder cancel(Actor actor, String key, UUID id, long revision) {
@@ -111,13 +108,15 @@ public class OrderCommands {
     private ExchangeOrder send(Actor actor, String key, OrderAction action, OrderState from, UUID id, long revision) {
         return execute(actor, key, action, id, revision, null, () -> {
             var order = current(actor, id, revision);
-            order.require(from);
-            if (from == OrderState.FAILED && !order.retryable()) throw ExchangeProblem.conflict("ORDER_NOT_RETRYABLE");
+            if (from != OrderState.FAILED) order.require(from);
+            else if (!order.retryable()) throw ExchangeProblem.conflict("ORDER_NOT_RETRYABLE");
             var assessment = checks.assess(actor, order.terms()).requireValid();
             if (!assessment.debit().iban().equals(order.signed().debitIban()) || !assessment.credit().iban().equals(order.signed().creditIban()))
                 throw ExchangeProblem.conflict("ACCOUNT_NUMBER_CHANGED");
             return assessment;
         }, assessment -> {
+            // The dispatcher locks in the same order.
+            dispatches.lockSubmitted(id);
             var order = locked(actor, id, revision);
             var queued = journal.byUser(actor, action, order, order.queue(assessment.indication(), assessment.expectedValueDate(), now()));
             dispatches.enqueue(id, now());

@@ -20,7 +20,7 @@ public class ExchangeBankEventGrpcService extends ExchangeBankEventServiceGrpc.E
     @Override public void reportExchangeResult(ReportExchangeResultRequest request, StreamObserver<ReportExchangeResultResponse> observer) {
         Calls.respond(observer, () -> {
             var order = results.report(WorkloadAuthorizationInterceptor.CALLER.get(), request.getEventId(), uuid(request.getClientId()), uuid(request.getOrderId()),
-                    request.getBankOrderId(), request.hasExecution() ? execution(request.getExecution()) : null,
+                    request.getBankOrderId(), request.hasContentHash() ? request.getContentHash() : null, request.hasExecution() ? execution(request.getExecution()) : null,
                     request.hasRejection() ? request.getRejection().getCode() : null);
             return ReportExchangeResultResponse.newBuilder().setOrderId(order.id().toString()).setRevision(order.revision()).build();
         });

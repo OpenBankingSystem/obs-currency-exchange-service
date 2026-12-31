@@ -40,6 +40,21 @@ message SigningRequest {
   int32 signature_count = 12;
   google.protobuf.Timestamp expires_at = 13;
   bool test_signing = 14;
+  // Requests signed by the matrix only. content_base64 and signing_hash belong to signing_group_id when it is set:
+  // the group the calling user can sign for now.
+  repeated ApprovalGroup groups = 15;
+  optional string signing_group_id = 16;
+}
+message ApprovalGroup {
+  string id = 1;
+  string name = 2;
+  int32 required_signatures = 3;
+  int32 collected_signatures = 4;
+  bool completed = 5;
+  bool available = 6;
+  repeated string remaining_members = 7;
+  // The signature must come with a fresh code from the signer's authenticator app.
+  bool code_required = 8;
 }
 
 message CreatePaymentSigningRequestRequest {
@@ -58,6 +73,10 @@ message RegisterDocumentRequest {
   repeated string required_signers = 8;
   google.protobuf.Timestamp expires_at = 9;
   string idempotency_key = 10;
+  // The client's signature matrix chooses the signers: required_signers must then be empty and
+  // resource_id a UUIDv7. The evidence has the same per-group form as for payments. Mandatory for CURRENCY_EXCHANGE, DEPOSIT,
+  // ACQUIRING_MERCHANT and ACQUIRING_REFUND.
+  bool use_signature_matrix = 11;
 }
 message ReadSigningRequestRequest { string corporate_context_token = 1; string request_id = 2; }
 message AddSignatureRequest {
@@ -66,6 +85,8 @@ message AddSignatureRequest {
   string key_id = 3;
   string signature_base64 = 4;
   string idempotency_key = 5;
+  // Six digits, only when the signing group requires a code. Sensitive. A different code needs a new idempotency key.
+  string confirmation_code = 6;
 }
 message SignRequest {
   string corporate_context_token = 1;
@@ -74,6 +95,8 @@ message SignRequest {
   string container_base64 = 4;
   string password = 5;
   string idempotency_key = 6;
+  // See AddSignatureRequest.confirmation_code.
+  string confirmation_code = 7;
 }
 message AuthorizePaymentSigningRequestRequest { string corporate_context_token = 1; string request_id = 2; }
 message ReadAuthorizationRequest { string client_id = 1; string request_id = 2; }
@@ -92,6 +115,10 @@ message AuthorizationEvidence {
   // Test approvals are never CMS signatures and must be rejected by production consumers.
   bool test_signing = 11;
   repeated TestApproval test_approvals = 12;
+  // Set for requests signed by the matrix: the completed signature matrix session. Every signature then has its own
+  // signed_content; field 10 is the unsigned base envelope.
+  optional string matrix_session_id = 13;
+  int64 matrix_revision = 14;
 }
 message VerifiedSignature {
   string user_id = 1;
@@ -99,8 +126,13 @@ message VerifiedSignature {
   string certificate_base64 = 3;
   string signature_base64 = 4;
   google.protobuf.Timestamp verified_at = 5;
+  // Signature matrix group and the exact bytes signed for it. One user may sign for several groups.
+  optional string group_id = 6;
+  bytes signed_content = 7;
 }
 message TestApproval {
   string user_id = 1;
   google.protobuf.Timestamp approved_at = 2;
+  optional string group_id = 3;
+  bytes signed_content = 4;
 }

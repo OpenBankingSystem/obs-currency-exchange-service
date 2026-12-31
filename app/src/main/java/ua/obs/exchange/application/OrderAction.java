@@ -12,6 +12,8 @@ public enum OrderAction {
     CANCELLED("CANCEL", "PAYMENTS_CANCEL", "CANCEL"),
     DISPATCH_STARTED("SUBMIT", null, null),
     DISPATCH_POSTPONED("SUBMIT", null, null),
+    /** The bank may have the order; lookups go on. */
+    DISPATCH_UNKNOWN("SUBMIT", null, null),
     DISPATCH_FAILED("SUBMIT", null, null),
     ACCEPTED_BY_BANK("SUBMIT", null, null),
     EXECUTED("UPDATE", null, null),

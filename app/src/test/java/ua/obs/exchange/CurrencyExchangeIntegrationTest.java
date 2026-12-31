@@ -21,6 +21,7 @@ import java.time.Instant;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.util.*;
+import java.util.function.Function;
 import java.util.concurrent.Callable;
 import java.util.concurrent.Executors;
 import org.junit.jupiter.api.AfterAll;
@@ -112,6 +113,7 @@ class CurrencyExchangeIntegrationTest {
         StandIns.now = NOON;
         var client = StandIns.id();
         owner = user("owner", client); colleague = user("colleague", client); stranger = user("stranger", StandIns.id());
+        StandIns.MATRIX.addAll(List.of(owner.id(), colleague.id()));
         uah = account(client, "UAH", "UA213223130000026007233566001", 100_000_000_00L);
         usd = account(client, "USD", "UA903052992990004149123456789", 0L);
         eur = account(client, "EUR", "UA573543470006762462054925026", 50_000_00L);
@@ -132,8 +134,10 @@ class CurrencyExchangeIntegrationTest {
         assertThat(error(post("owner", id, "authorize", 2, "early"))).isEqualTo("409 SIGNATURE_REQUIRED");
         var signing = step("owner", id, "signing", 2);
         assertThat(signing.path("revision").longValue()).as("opening a request does not change what is signed").isEqualTo(2);
+        var requestId = signing.path("signing").path("requestId").stringValue();
+        assertThat(step("colleague", id, "signing", 2).path("signing").path("requestId").stringValue()).as("the second signer joins").isEqualTo(requestId);
         assertThat(error(post("owner", id, "authorize", 2, "unsigned"))).isEqualTo("409 SIGNATURE_REQUIRED");
-        var request = StandIns.SIGNING.get(signing.path("signing").path("requestId").stringValue());
+        var request = StandIns.SIGNING.get(requestId);
         var signed = json.readTree(Base64.getDecoder().decode(json.readTree(Base64.getDecoder().decode(request.getContentBase64())).path("payloadBase64").stringValue()));
         assertThat(signed.path("terms").path("amountMinor").longValue()).isEqualTo(1_000_000);
         assertThat(signed.path("debitIban").stringValue()).isEqualTo("UA213223130000026007233566001");
@@ -152,7 +156,9 @@ class CurrencyExchangeIntegrationTest {
         assertThat(sent.getTerms().getGroundCode()).isEqualTo("010");
         assertThat(sent.getTerms().getCreditIban()).isEqualTo("UA903052992990004149123456789");
         assertThat(sent.getSignedBody().toByteArray()).isEqualTo(Base64.getDecoder().decode(request.getContentBase64()));
-        assertThat(sent.getSignaturesList()).singleElement().satisfies(signature -> assertThat(signature.getUserId()).isEqualTo(owner.id().toString()));
+        assertThat(sent.getMatrixRevision()).isEqualTo(4);
+        assertThat(sent.getSignaturesList()).extracting(ExchangeSignature::getUserId).containsExactlyInAnyOrder(owner.id().toString(), colleague.id().toString());
+        assertThat(sent.getSignatures(0).getSignedBody()).isNotEqualTo(sent.getSignatures(1).getSignedBody());
 
         var result = executed(id, "event-1", "41.60", 41_600_000, 1_000_000);
         assertThat(events(tls.connector).reportExchangeResult(result).getRevision()).isEqualTo(7);
@@ -256,20 +262,174 @@ class CurrencyExchangeIntegrationTest {
         var id = create("owner", purchase("1")).path("id").stringValue();
         step("owner", id, "ready", 1);
         var first = step("owner", id, "signing", 2).path("signing").path("requestId").stringValue();
-        assertThat(step("owner", id, "signing", 2).path("signing").path("requestId").stringValue()).as("still open").isEqualTo(first);
-        assertThat(error(post("colleague", id, "signing", 2, "k1"))).isEqualTo("409 SIGNING_BY_ANOTHER_USER");
-        StandIns.now = NOON.plusSeconds(901);
+        StandIns.now = NOON.plusSeconds(24 * 3600);
         var second = step("colleague", id, "signing", 2).path("signing").path("requestId").stringValue();
         assertThat(second).isNotEqualTo(first);
         StandIns.SIGNING.get(second).setState("VERIFIED");
-        StandIns.tamper = evidence -> evidence.setSignatures(0, evidence.getSignatures(0).toBuilder().setUserId(owner.id().toString()));
-        assertThat(error(post("colleague", id, "authorize", 2, "k2"))).as("another signer").isEqualTo("409 INVALID_SIGNING_EVIDENCE");
-        StandIns.tamper = evidence -> evidence.setSignedContent(com.google.protobuf.ByteString.copyFromUtf8("{}"));
-        assertThat(error(post("colleague", id, "authorize", 2, "k3"))).as("other bytes").isEqualTo("409 INVALID_SIGNING_EVIDENCE");
-        StandIns.tamper = evidence -> evidence.setTestSigning(true).clearSignatures().setState("TEST_VERIFIED");
-        assertThat(error(post("colleague", id, "authorize", 2, "k4"))).as("test approval").isEqualTo("409 INVALID_SIGNING_EVIDENCE");
+        List<java.util.function.UnaryOperator<ua.obs.exchange.infrastructure.esignwire.AuthorizationEvidence.Builder>> forgeries = List.of(
+                evidence -> evidence.setResourceRevision(9), evidence -> evidence.clearMatrixSessionId(), evidence -> evidence.clearSignatures(),
+                evidence -> evidence.setTestSigning(true).setState("TEST_VERIFIED"), evidence -> evidence.setMatrixRevision(5),
+                evidence -> evidence.setSignedContent(com.google.protobuf.ByteString.copyFromUtf8("{}")),
+                evidence -> evidence.setSignatures(1, evidence.getSignatures(0)),
+                evidence -> evidence.setSignatures(0, evidence.getSignatures(0).toBuilder().setSignedContent(evidence.getSignedContent())),
+                evidence -> evidence.setSignatures(0, evidence.getSignatures(0).toBuilder().setUserId(stranger.id().toString())));
+        for (var forgery : forgeries) {
+            StandIns.tamper = forgery::apply;
+            assertThat(error(post("colleague", id, "authorize", 2, UUID.randomUUID().toString()))).isEqualTo("409 INVALID_SIGNING_EVIDENCE");
+        }
         StandIns.tamper = evidence -> evidence;
         assertThat(step("colleague", id, "authorize", 2).path("state").stringValue()).isEqualTo("AUTHORIZED");
+    }
+
+    @Test void refusesToSignWithoutAMatrix() throws Exception {
+        var id = create("owner", purchase("1")).path("id").stringValue();
+        step("owner", id, "ready", 1);
+        StandIns.MATRIX.clear();
+        assertThat(error(post("owner", id, "signing", 2, "none"))).isEqualTo("409 SIGNATURE_MATRIX_NOT_CONFIGURED");
+    }
+
+    @Test void upgradeAsksForNewSignaturesUnlessTheBankMayHaveTheOrder() throws Exception {
+        sql.execute("DROP DATABASE IF EXISTS upgrade");
+        sql.execute("CREATE DATABASE upgrade");
+        String url = postgres.getJdbcUrl().replace("/" + postgres.getDatabaseName(), "/upgrade");
+        var flyway = org.flywaydb.core.Flyway.configure().dataSource(url, postgres.getUsername(), postgres.getPassword()).schemas("exchange").defaultSchema("exchange");
+        flyway.target("1").load().migrate();
+        var old = new JdbcTemplate(new org.springframework.jdbc.datasource.DriverManagerDataSource(url, postgres.getUsername(), postgres.getPassword()));
+        var ids = new LinkedHashMap<String, UUID>();
+        for (var name : List.of("READY", "READY signing", "AUTHORIZED", "QUEUED", "QUEUED tried", "IN_BANK", "FAILED")) {
+            var state = name.split(" ")[0];
+            var id = old.queryForObject("""
+                    INSERT INTO exchange.orders (client_id, created_by, deal_type, document_number, terms, state, revision, signed_content, content_hash, signing, bank_order_id, failure_code, created_at, updated_at)
+                    VALUES (?, ?, 'BUY', ?, '{}', ?, 4, 'x', repeat('a', 64), ?::jsonb, ?, ?, now(), now()) RETURNING order_id
+                    """, UUID.class, StandIns.id(), StandIns.id(), name, state, name.equals("READY") ? null : "{\"signer\":\"one\",\"attempt\":1}",
+                    state.equals("IN_BANK") ? "B" : null, state.equals("FAILED") ? "DISPATCH_ATTEMPTS_EXHAUSTED" : null);
+            ids.put(name, id);
+            if (!state.equals("READY")) old.update("INSERT INTO exchange.signing_evidence VALUES (?, gen_random_uuid(), 'x', repeat('b', 64), '[]', false)", id);
+            // A manual retry leaves zero attempts although the bank was already asked.
+            if (state.equals("QUEUED")) old.update("INSERT INTO exchange.dispatches (order_id, state, attempts, available_at) VALUES (?, 'PENDING', 0, now())", id);
+            if (state.equals("FAILED")) old.update("INSERT INTO exchange.dispatches (order_id, state, attempts, available_at) VALUES (?, 'DONE', 8, now())", id);
+            if (List.of("QUEUED tried", "IN_BANK", "FAILED").contains(name))
+                old.update("INSERT INTO exchange.order_history (order_id, revision, to_state, operation, actor, occurred_at) VALUES (?, 4, 'SENDING', 'DISPATCH_STARTED', 'job', now())", id);
+        }
+        flyway.target("latest").load().migrate();
+
+        for (var name : List.of("READY signing", "AUTHORIZED", "QUEUED")) {
+            assertThat(old.queryForMap("SELECT state, revision, signing FROM exchange.orders WHERE order_id = ?", ids.get(name))).as(name)
+                    .containsEntry("state", "READY").containsEntry("revision", 5L).containsEntry("signing", null);
+            assertThat(old.queryForObject("SELECT code FROM exchange.order_history WHERE order_id = ? AND operation = 'SIGNATURE_RECALLED'", String.class, ids.get(name)))
+                    .isEqualTo("SIGNATURE_MATRIX_REQUIRED");
+        }
+        assertThat(old.queryForObject("SELECT revision FROM exchange.orders WHERE order_id = ?", Long.class, ids.get("READY"))).as("never signed").isEqualTo(4);
+        assertThat(old.queryForList("SELECT order_id FROM exchange.dispatches WHERE submitted", UUID.class)).containsExactlyInAnyOrder(ids.get("QUEUED tried"), ids.get("FAILED"));
+        assertThat(old.queryForMap("SELECT o.state, o.failure_code, d.state AS dispatch FROM exchange.orders o JOIN exchange.dispatches d USING (order_id) WHERE order_id = ?", ids.get("FAILED")))
+                .as("given up without an answer").containsEntry("state", "OUTCOME_UNKNOWN").containsEntry("failure_code", null).containsEntry("dispatch", "PENDING");
+        assertThat(old.queryForList("SELECT order_id FROM exchange.signing_evidence", UUID.class))
+                .containsExactlyInAnyOrder(ids.get("QUEUED tried"), ids.get("IN_BANK"), ids.get("FAILED"));
+        assertThat(old.queryForObject("SELECT count(*) FROM exchange.orders WHERE signing ? 'signer'".replace("?", "??"), Integer.class)).isZero();
+        assertThatThrownBy(() -> old.update("INSERT INTO exchange.signing_evidence VALUES (?, gen_random_uuid(), 'x', repeat('b', 64), '[]', false, NULL, NULL, '[]')", ids.get("READY")))
+                .hasMessageContaining("signing_evidence_matrix");
+    }
+
+    @Test void sendsAnOrderSignedBeforeTheUpgradeWithItsOwnEvidence() throws Exception {
+        var id = authorized("1");
+        step("owner", id, "submit", 3);
+        // What V2 leaves of an order the bank may already have: one signature without a group or a session.
+        sql.execute("ALTER TABLE exchange.signing_evidence DROP CONSTRAINT signing_evidence_matrix");
+        try {
+            sql.update("UPDATE exchange.signing_evidence SET matrix_session_id = NULL, matrix_revision = NULL, signatures = jsonb_build_array((signatures -> 0) - 'groupId' - 'signedContent')");
+            assertThat(dispatch.dispatchNext()).isTrue();
+        } finally {
+            sql.execute("ALTER TABLE exchange.signing_evidence ADD CONSTRAINT signing_evidence_matrix CHECK (matrix_session_id IS NOT NULL AND matrix_revision > 0) NOT VALID");
+        }
+        var sent = StandIns.BANK.getFirst();
+        assertThat(sent.hasMatrixSessionId()).isFalse();
+        assertThat(sent.getSignaturesList()).singleElement().satisfies(signature -> assertThat(signature.hasGroupId()).isFalse());
+        assertThat(get("owner", "/orders/" + id).path("state").stringValue()).isEqualTo("IN_BANK");
+    }
+
+    @Test void aLostAcceptanceIsFoundInsteadOfSentAgain() throws Exception {
+        var id = authorized("1");
+        step("owner", id, "submit", 3);
+        StandIns.bankAnswer = request -> null;
+        StandIns.lookupAnswer = request -> StandIns.found(request, BankLookupStatus.BANK_LOOKUP_STATUS_ACCEPTED).setBankOrderId("BANK-7").build();
+        assertThat(dispatch.dispatchNext()).isTrue();
+        StandIns.now = StandIns.now.plusSeconds(60);
+        assertThat(dispatch.dispatchNext()).isTrue();
+        assertThat(get("owner", "/orders/" + id).path("state").stringValue()).isEqualTo("IN_BANK");
+        assertThat(get("owner", "/orders/" + id).path("bankOrderId").stringValue()).isEqualTo("BANK-7");
+        assertThat(StandIns.BANK).hasSize(1);
+        assertThat(dispatch.dispatchNext()).isFalse();
+    }
+
+    @Test void anUnknownOutcomeIsNeverSentAgainUntilTheBankAnswers() throws Exception {
+        var id = authorized("1");
+        step("owner", id, "submit", 3);
+        StandIns.bankAnswer = request -> null;
+        var answers = List.<Function<LookupExchangeRequest, LookupExchangeResponse>>of(request -> null,
+                request -> StandIns.found(request, BankLookupStatus.BANK_LOOKUP_STATUS_UNKNOWN).build(),
+                request -> StandIns.found(request, BankLookupStatus.BANK_LOOKUP_STATUS_NOT_ACCEPTED).setContentHash("0".repeat(64)).build(),
+                request -> StandIns.found(request, BankLookupStatus.BANK_LOOKUP_STATUS_NOT_ACCEPTED).setClientId("another").build(),
+                request -> StandIns.found(request, BankLookupStatus.BANK_LOOKUP_STATUS_NOT_ACCEPTED).setBankOrderId("BANK-1").build(),
+                request -> StandIns.found(request, BankLookupStatus.BANK_LOOKUP_STATUS_ACCEPTED).build());
+        assertThat(dispatch.dispatchNext()).isTrue();
+        for (var answer : answers) {
+            StandIns.lookupAnswer = answer;
+            StandIns.now = StandIns.now.plusSeconds(3600);
+            assertThat(dispatch.dispatchNext()).isTrue();
+        }
+        assertThat(StandIns.BANK).as("sent once whatever the unclear answers").hasSize(1);
+        assertThat(StandIns.LOOKUPS).hasSize(6);
+        var unknown = get("owner", "/orders/" + id);
+        assertThat(unknown.path("state").stringValue()).isEqualTo("OUTCOME_UNKNOWN");
+        assertThat(unknown.path("failureCode").isMissingNode()).isTrue();
+        assertThat(unknown.path("retryable").booleanValue()).isTrue();
+        assertThat(error(send("owner", "POST", "/orders", "dup", purchase("1")))).isEqualTo("409 DOCUMENT_NUMBER_USED");
+        assertThat(error(post("owner", id, "cancel", unknown.path("revision").longValue(), "c"))).isEqualTo("409 INVALID_ORDER_STATE");
+        // The company may only hurry the question.
+        step("owner", id, "retry", unknown.path("revision").longValue());
+        assertThat(dispatch.dispatchNext()).isTrue();
+        assertThat(StandIns.BANK).hasSize(1);
+        assertThat(StandIns.LOOKUPS).hasSize(7);
+
+        // The bank's own report settles it, but only for the content that was signed.
+        var report = ReportExchangeResultRequest.newBuilder().setEventId("late").setClientId(owner.client().toString()).setOrderId(id).setBankOrderId("BANK-9").setRejection(ExchangeRejection.newBuilder().setCode("LIMIT_EXCEEDED")).build();
+        var hash = StandIns.BANK.getFirst().getContentHash();
+        assertThatThrownBy(() -> events(tls.connector).reportExchangeResult(report)).satisfies(failure -> assertThat(Status.fromThrowable(failure).getCode()).isEqualTo(Status.Code.ABORTED));
+        assertThatThrownBy(() -> events(tls.connector).reportExchangeResult(report.toBuilder().setContentHash("0".repeat(64)).build()))
+                .satisfies(failure -> assertThat(Status.fromThrowable(failure).getCode()).isEqualTo(Status.Code.FAILED_PRECONDITION));
+        events(tls.connector).reportExchangeResult(report.toBuilder().setContentHash(hash).build());
+        events(tls.connector).reportExchangeResult(report.toBuilder().setContentHash(hash).build());
+        var rejected = get("owner", "/orders/" + id);
+        assertThat(rejected.path("state").stringValue()).isEqualTo("REJECTED");
+        assertThat(rejected.path("bankOrderId").stringValue()).isEqualTo("BANK-9");
+        StandIns.now = StandIns.now.plusSeconds(3600);
+        assertThat(dispatch.dispatchNext()).as("nothing is left to ask").isFalse();
+    }
+
+    @Test void whatTheBankNeverTookCanBeGivenUp() throws Exception {
+        var id = authorized("1");
+        step("owner", id, "submit", 3);
+        StandIns.bankAnswer = request -> null;
+        for (int i = 0; i < 4; i++) { assertThat(dispatch.dispatchNext()).isTrue(); StandIns.now = StandIns.now.plusSeconds(3600); }
+        var failed = get("owner", "/orders/" + id);
+        assertThat(failed.path("failureCode").stringValue()).isEqualTo("DISPATCH_ATTEMPTS_EXHAUSTED");
+        assertThat(step("owner", id, "cancel", failed.path("revision").longValue()).path("state").stringValue()).isEqualTo("CANCELLED");
+        assertThat(send("owner", "POST", "/orders", "again", purchase("1")).statusCode()).as("its number is free again").isEqualTo(201);
+        assertThat(dispatch.dispatchNext()).isFalse();
+    }
+
+    @Test void aRejectionFoundByALookupIsFinal() throws Exception {
+        var id = authorized("1");
+        step("owner", id, "submit", 3);
+        StandIns.bankAnswer = request -> null;
+        StandIns.lookupAnswer = request -> StandIns.found(request, BankLookupStatus.BANK_LOOKUP_STATUS_REJECTED).setCode("DISPATCH_ATTEMPTS_EXHAUSTED").build();
+        dispatch.dispatchNext();
+        StandIns.now = StandIns.now.plusSeconds(60);
+        assertThat(dispatch.dispatchNext()).isTrue();
+        var refused = get("owner", "/orders/" + id);
+        assertThat(refused.path("failureCode").stringValue()).as("our own code cannot come from the bank").isEqualTo("BANK_REJECTED");
+        assertThat(refused.path("retryable").booleanValue()).isFalse();
+        assertThat(StandIns.BANK).hasSize(1);
     }
 
     @Test void repeatsUnknownBankAnswersButNeverARefusal() throws Exception {
@@ -283,6 +443,9 @@ class CurrencyExchangeIntegrationTest {
             assertThat(dispatch.dispatchNext()).as("waits before the next attempt").isFalse();
             StandIns.now = StandIns.now.plusSeconds(60);
         }
+        assertThat(get("owner", "/orders/" + id).path("state").stringValue()).isEqualTo("OUTCOME_UNKNOWN");
+        StandIns.now = StandIns.now.plusSeconds(900);
+        assertThat(dispatch.dispatchNext()).as("the bank proves that it never took the order").isTrue();
         var failed = get("owner", "/orders/" + id);
         assertThat(failed.path("failureCode").stringValue()).isEqualTo("DISPATCH_ATTEMPTS_EXHAUSTED");
         assertThat(failed.path("retryable").booleanValue()).isTrue();
@@ -295,6 +458,7 @@ class CurrencyExchangeIntegrationTest {
         assertThat(refused.path("failureCode").stringValue()).isEqualTo("LIMIT_EXCEEDED");
         assertThat(error(post("owner", id, "retry", refused.path("revision").longValue(), "k"))).isEqualTo("409 ORDER_NOT_RETRYABLE");
         assertThat(StandIns.BANK).hasSize(4).allMatch(request -> request.getOrderId().equals(id));
+        assertThat(StandIns.LOOKUPS).as("asked before every repeat").hasSize(4).allMatch(request -> request.getContentHash().equals(StandIns.BANK.getFirst().getContentHash()));
 
         var other = authorized("2");
         step("owner", other, "submit", 3);

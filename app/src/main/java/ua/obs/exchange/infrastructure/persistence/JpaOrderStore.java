@@ -61,13 +61,15 @@ class JpaOrderStore implements OrderStore {
     @Override public void saveEvidence(UUID orderId, SigningEvidence value) {
         var row = new EvidenceEntity();
         row.orderId = orderId; row.requestId = value.requestId(); row.signedContent = value.signedContent(); row.signingHash = value.signingHash();
-        row.signatures = write(value.signatures()); row.testSigning = value.testSigning();
+        row.matrixSessionId = value.matrixSessionId(); row.matrixRevision = value.matrixRevision();
+        row.signatures = write(value.signatures()); row.testApprovals = write(value.testApprovals()); row.testSigning = value.testSigning();
         evidence.save(row);
     }
     @Override public SigningEvidence evidence(UUID orderId) {
         var row = evidence.findById(orderId).orElseThrow();
-        return new SigningEvidence(row.requestId, row.signedContent, row.signingHash,
-                Arrays.asList(json.readValue(row.signatures, SigningEvidence.Signature[].class)), row.testSigning);
+        return new SigningEvidence(row.requestId, row.signedContent, row.signingHash, row.matrixSessionId, row.matrixRevision,
+                Arrays.asList(json.readValue(row.signatures, SigningEvidence.Signature[].class)),
+                Arrays.asList(json.readValue(row.testApprovals, SigningEvidence.TestApproval[].class)), row.testSigning);
     }
 
     private ExchangeOrder domain(OrderEntity row) {

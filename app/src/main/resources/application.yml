@@ -1,3 +1,9 @@
+# Workload certificate for Kafka. KafkaTransportPolicy in obs-tls refuses a plaintext broker outside dev, test and local.
+kafka:
+  identity:
+    certificate: ${EXCHANGE_TLS_CERTIFICATE:}
+    private-key: ${EXCHANGE_TLS_PRIVATE_KEY:}
+    ca: ${EXCHANGE_TLS_CA:}
 spring:
   application:
     name: obs-currency-exchange-service
@@ -32,7 +38,7 @@ spring:
     properties:
       ssl.protocol: TLSv1.3
       ssl.enabled.protocols: TLSv1.3
-      security.protocol: ${EXCHANGE_KAFKA_SECURITY_PROTOCOL:PLAINTEXT}
+      security.protocol: ${EXCHANGE_KAFKA_SECURITY_PROTOCOL:${kafka.transport.default-protocol}}
   grpc:
     server:
       port: ${EXCHANGE_GRPC_PORT:9103}
@@ -99,6 +105,8 @@ exchange:
     rate-deviation-warning: ${EXCHANGE_RATE_DEVIATION_WARNING:0.05}
     dispatch-attempts: ${EXCHANGE_DISPATCH_ATTEMPTS:8}
     dispatch-retry: ${EXCHANGE_DISPATCH_RETRY:PT5S}
+    # How often the bank is asked about an order whose outcome is unknown.
+    reconcile-delay: ${EXCHANGE_DISPATCH_RECONCILE_DELAY:PT15M}
   dispatch:
     enabled: ${EXCHANGE_DISPATCH_ENABLED:true}
     interval: ${EXCHANGE_DISPATCH_INTERVAL:PT1S}

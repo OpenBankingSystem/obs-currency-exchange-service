@@ -18,16 +18,18 @@ public class BankResults {
     private final OrderStore orders;
     private final OrderJournal journal;
     private final Receipts receipts;
+    private final DispatchQueue dispatches;
     private final OrderCodec codec;
     private final Clock clock;
 
-    public BankResults(OrderStore orders, OrderJournal journal, Receipts receipts, OrderCodec codec, Clock clock) {
-        this.orders = orders; this.journal = journal; this.receipts = receipts; this.codec = codec; this.clock = clock;
+    public BankResults(OrderStore orders, OrderJournal journal, Receipts receipts, DispatchQueue dispatches, OrderCodec codec, Clock clock) {
+        this.orders = orders; this.journal = journal; this.receipts = receipts; this.dispatches = dispatches; this.codec = codec; this.clock = clock;
     }
 
-    /** Exactly one of executed and rejectionCode is set. */
+    /** Exactly one of executed and rejectionCode is set. contentHash may be null; it ties the result to what was signed when our submission has no answer. */
     @Transactional
-    public ExchangeOrder report(String workload, String eventId, UUID clientId, UUID orderId, String bankOrderId, Executed executed, String rejectionCode) {
+    public ExchangeOrder report(String workload, String eventId, UUID clientId, UUID orderId, String bankOrderId, String contentHash,
+            Executed executed, String rejectionCode) {
         OrderCommands.requireKey(eventId);
         if ((executed == null) == (rejectionCode == null)) throw ExchangeProblem.invalid("RESULT_REQUIRED");
         if (rejectionCode != null && !rejectionCode.matches("[A-Z][A-Z0-9_]{1,63}")) throw ExchangeProblem.invalid("INVALID_REJECTION_CODE");
@@ -38,9 +40,17 @@ public class BankResults {
             if (!known.get().fingerprint().equals(fingerprint)) throw ExchangeProblem.conflict("EVENT_ID_REUSED");
             return orders.find(clientId, orderId).orElseThrow();
         }
+        boolean submitted = dispatches.lockSubmitted(orderId);
         var order = orders.lock(clientId, orderId).orElseThrow(OrderQueries::notFound);
-        // The bank may finish before its acceptance is stored here; the connector then repeats the event.
-        if (order.state() == OrderState.QUEUED || order.state() == OrderState.SENDING || order.retryable()) throw ExchangeProblem.conflict("ACCEPTANCE_NOT_RECORDED");
+        if (order.state() == OrderState.QUEUED || order.state() == OrderState.SENDING || order.retryable()) {
+            // Without the hash the connector repeats the event until the acceptance is stored.
+            if (!submitted || contentHash == null) throw ExchangeProblem.conflict("ACCEPTANCE_NOT_RECORDED");
+            if (!contentHash.equals(order.signed().hash())) throw ExchangeProblem.conflict("CONTENT_HASH_MISMATCH");
+            if (bankOrderId.isBlank() || bankOrderId.length() > 255 || !bankOrderId.equals(bankOrderId.strip()) || bankOrderId.chars().anyMatch(Character::isISOControl))
+                throw ExchangeProblem.invalid("INVALID_BANK_ORDER_ID");
+            order = journal.byBank(workload, OrderAction.ACCEPTED_BY_BANK, order, order.acceptedLate(bankOrderId, clock.instant().truncatedTo(ChronoUnit.MICROS)), null);
+            dispatches.finish(orderId);
+        }
         if (!bankOrderId.equals(order.bankOrderId())) throw ExchangeProblem.conflict("BANK_ORDER_ID_MISMATCH");
         var now = clock.instant().truncatedTo(ChronoUnit.MICROS);
         var next = executed == null ? order.rejected(rejectionCode, now)

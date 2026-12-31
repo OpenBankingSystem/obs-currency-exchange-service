@@ -34,5 +34,18 @@ class SigningEnvelope {
                     && MessageDigest.isEqual(order.signed().content(), Base64.getDecoder().decode(text(node, "payloadBase64")));
         } catch (JacksonException | IllegalArgumentException malformed) { return false; }
     }
+    /** The bytes one person signed must be the common envelope plus the matrix payload naming the session, the group and the person. */
+    boolean coversGroup(ExchangeOrder order, byte[] envelope, byte[] signed, String session, long matrixRevision, String group, String user) {
+        try {
+            var common = JSON.readTree(envelope);
+            var own = JSON.readTree(signed);
+            if (!own.isObject() || own.size() != common.size() + 1 || !"obs-esign-envelope-v2".equals(text(own, "schema"))) return false;
+            for (var field : common.properties())
+                if (!field.getKey().equals("schema") && !field.getValue().equals(own.get(field.getKey()))) return false;
+            var expected = String.join("\n", "obs-signature-matrix-v1", order.clientId().toString(), session, Long.toString(matrixRevision), RESOURCE_TYPE,
+                    order.id().toString(), Long.toString(order.revision()), order.signed().hash(), group, user);
+            return expected.equals(new String(Base64.getDecoder().decode(text(own, "matrixPayloadBase64")), java.nio.charset.StandardCharsets.UTF_8));
+        } catch (JacksonException | IllegalArgumentException malformed) { return false; }
+    }
     private static String text(JsonNode node, String field) { return node.path(field).isString() ? node.path(field).stringValue() : ""; }
 }
