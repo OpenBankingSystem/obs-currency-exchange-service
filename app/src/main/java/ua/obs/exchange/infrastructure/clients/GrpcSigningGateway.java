@@ -122,6 +122,7 @@ class GrpcSigningGateway implements SigningGateway, DisposableBean {
     }
 
     /** Short summary for the signing screen; the signatures cover the content, not this text. */
+    /** Every term of the order: a person must see all that the signature covers. */
     private String display(ExchangeOrder order) {
         var terms = order.terms();
         var view = new LinkedHashMap<String, Object>();
@@ -138,7 +139,15 @@ class GrpcSigningGateway implements SigningGateway, DisposableBean {
         view.put("rateType", terms.rateType().name());
         if (terms.fixedRate() != null) view.put("fixedRate", terms.fixedRate().toPlainString());
         view.put("settlement", terms.settlement().name());
+        if (terms.settlementDate() != null) view.put("settlementDate", terms.settlementDate().toString());
         view.put("purpose", terms.purpose());
+        if (terms.groundCode() != null) view.put("groundCode", terms.groundCode());
+        if (terms.operationCode() != null) view.put("operationCode", terms.operationCode());
+        if (terms.contract() != null) view.put("contract", terms.contract());
+        if (!terms.documents().isEmpty()) view.put("documents", terms.documents());
+        if (terms.ownFundsExemption() != null) view.put("ownFundsExemption", terms.ownFundsExemption());
+        if (terms.contactName() != null) view.put("contactName", terms.contactName());
+        if (terms.contactPhone() != null) view.put("contactPhone", terms.contactPhone());
         return json.writeValueAsString(view);
     }
     /** Matrix groups and sessions need not be version 7. */

@@ -141,6 +141,9 @@ class CurrencyExchangeIntegrationTest {
         var signed = json.readTree(Base64.getDecoder().decode(json.readTree(Base64.getDecoder().decode(request.getContentBase64())).path("payloadBase64").stringValue()));
         assertThat(signed.path("terms").path("amountMinor").longValue()).isEqualTo(1_000_000);
         assertThat(signed.path("debitIban").stringValue()).isEqualTo("UA213223130000026007233566001");
+        var shown = json.readTree(request.getDisplayJson());
+        for (var term : signed.path("terms").properties())
+            if (!term.getValue().isNull() && !term.getKey().endsWith("AccountId")) assertThat(shown.get(term.getKey())).as("the signer sees " + term.getKey()).isEqualTo(term.getValue());
         request.setState("VERIFIED");
         assertThat(step("owner", id, "authorize", 2).path("state").stringValue()).isEqualTo("AUTHORIZED");
         // The evidence is already stored, so the end of the signing request changes nothing.
