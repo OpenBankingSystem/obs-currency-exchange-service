@@ -8,7 +8,7 @@
 <dependency><groupId>com.google.protobuf</groupId><artifactId>protobuf-java</artifactId></dependency>
 </dependencies>
 <build><resources><resource><directory>src/main/proto</directory></resource></resources><plugins>
-<plugin><groupId>io.github.ascopes</groupId><artifactId>protobuf-maven-plugin</artifactId><version>4.0.3</version>
+<plugin><groupId>io.github.ascopes</groupId><artifactId>protobuf-maven-plugin</artifactId><version>5.1.13</version>
 <configuration><protocVersion>${protobuf-java.version}</protocVersion><binaryMavenPlugins><binaryMavenPlugin><groupId>io.grpc</groupId><artifactId>protoc-gen-grpc-java</artifactId><version>${grpc.version}</version><options>@generated=omit</options></binaryMavenPlugin></binaryMavenPlugins></configuration>
 <executions><execution><goals><goal>generate</goal></goals></execution></executions></plugin>
 </plugins></build></project>
